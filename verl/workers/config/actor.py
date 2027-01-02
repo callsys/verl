@@ -135,6 +135,9 @@ class PolicyLossConfig(BaseConfig):
         dro_beta (Optional[float]): Quadratic log-ratio penalty for DRO. Required when loss_mode is 'dro'.
         npo_beta (float): Decay of the slow average of NPO's anchor, m <- beta * m + (1 - beta) * theta.
         npo_alpha (float): Weight of the policy in NPO's anchor, phi <- alpha * theta + (1 - alpha) * m.
+        npo_anchor_mode (str): How NPO constructs the lookahead anchor: 'param' (default, parameter-space
+            phi = alpha * theta + (1 - alpha) * m) or 'dist' (distribution-space geometric interpolation
+            between policy and slow-average log-probabilities).
         rollout_correction (RolloutCorrectionConfig): Configuration for rollout correction.
         triage (TriageConfig): Gate and Repair settings, used when loss_mode is 'triage'.
     """
@@ -148,6 +151,7 @@ class PolicyLossConfig(BaseConfig):
     dro_beta: Optional[float] = None
     npo_beta: float = 0.99
     npo_alpha: float = 0.9
+    npo_anchor_mode: str = "param"
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
     triage: TriageConfig = field(default_factory=TriageConfig)
 
@@ -155,6 +159,10 @@ class PolicyLossConfig(BaseConfig):
         for name in ("npo_beta", "npo_alpha"):
             if not 0 < getattr(self, name) < 1:
                 raise ValueError(f"policy_loss.{name} must be in (0, 1), got {getattr(self, name)}.")
+        if self.npo_anchor_mode not in ("param", "dist"):
+            raise ValueError(
+                f"policy_loss.npo_anchor_mode must be 'param' or 'dist', got {self.npo_anchor_mode!r}."
+            )
 
 
 def is_npo(actor_rollout_ref: Optional[DictConfig]) -> bool:

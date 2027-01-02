@@ -119,6 +119,7 @@ actor_rollout_ref:
       dro_beta: null
       npo_beta: 0.99
       npo_alpha: 0.9
+      npo_anchor_mode: param
       triage:
         _target_: verl.workers.config.TriageConfig
         gate_segment_size: 64

@@ -444,3 +444,133 @@ def test_npo_step_once_gates_anchor_capture_without_reference_policy(loss_mode, 
         else ["old_log_prob", "advantage", "update_actor"]
     )
     assert stages == expected
+
+
+def test_npo_anchor_mode_config_validation():
+    """npo_anchor_mode defaults to 'param', accepts 'dist', and rejects unknown modes."""
+    assert PolicyLossConfig().npo_anchor_mode == "param"
+    assert PolicyLossConfig(npo_anchor_mode="dist").npo_anchor_mode == "dist"
+    with pytest.raises(ValueError, match="npo_anchor_mode"):
+        PolicyLossConfig(npo_anchor_mode="invalid")
+
+
+def test_blend_anchor_stats_matches_param_interpolation_first_order():
+    """Distribution-space geometric interpolation matches FP64 parameter-space NPO to O(||theta - m||^2)."""
+    torch.manual_seed(42)
+    alpha = 0.9
+    eps = 1e-4
+    x = torch.randn(6, 8, dtype=torch.float64)
+    w_m = torch.randn(8, VOCAB, dtype=torch.float64)
+    delta = torch.randn_like(w_m)
+    w_theta = w_m + eps * delta
+    w_phi = alpha * w_theta + (1.0 - alpha) * w_m
+
+    sampler_logits = torch.randn(6, VOCAB, dtype=torch.float64)
+    ids, log_mu = _sampler_head(sampler_logits)
+    sampled = torch.randint(0, VOCAB, (6,))
+    adv = torch.randn(6, dtype=torch.float64)
+
+    # 1. Exact parameter-space anchor phi = alpha * theta + (1 - alpha) * m
+    a_param = npo.partition_statistics(x @ w_phi, ids, log_mu, sampled)
+    w_p1 = w_theta.clone().requires_grad_(True)
+    s_param = npo.partition_statistics(
+        x @ w_p1,
+        ids,
+        log_mu,
+        sampled,
+        anchor_head_log_probs=a_param["head_log_probs"],
+        anchor_tail_log_prob=a_param["tail_log_prob"],
+    )
+    h_param = s_param["log_probs"] - a_param["log_probs"] + s_param["kl"] - a_param["kl"]
+    loss_param = (-adv * h_param + 0.5 * s_param["var"]).mean()
+    (grad_param,) = torch.autograd.grad(loss_param, w_p1)
+
+    # 2. Distribution-space geometric interpolation between theta and m
+    a_theta = npo.partition_statistics(x @ w_theta, ids, log_mu, sampled)
+    a_slow = npo.partition_statistics(x @ w_m, ids, log_mu, sampled)
+    a_dist = npo.blend_anchor_stats(a_theta, a_slow, alpha)
+    w_p2 = w_theta.clone().requires_grad_(True)
+    s_dist = npo.partition_statistics(
+        x @ w_p2,
+        ids,
+        log_mu,
+        sampled,
+        anchor_head_log_probs=a_dist["head_log_probs"],
+        anchor_tail_log_prob=a_dist["tail_log_prob"],
+    )
+    h_dist = s_dist["log_probs"] - a_dist["log_probs"] + s_dist["kl"] - a_dist["kl"]
+    loss_dist = (-adv * h_dist + 0.5 * s_dist["var"]).mean()
+    (grad_dist,) = torch.autograd.grad(loss_dist, w_p2)
+
+    # First-order equivalence: h, var, loss, and gradient all agree tightly for small ||theta - m||
+    assert torch.allclose(h_dist, h_param, rtol=1e-3, atol=1e-8)
+    assert torch.allclose(s_dist["var"], s_param["var"], rtol=1e-2, atol=1e-12)
+    assert torch.allclose(loss_dist, loss_param, rtol=1e-3, atol=1e-8)
+    assert torch.allclose(grad_dist, grad_param, rtol=1e-4, atol=1e-7)
+    # Identity when theta == m
+    a_same = npo.blend_anchor_stats(a_theta, a_theta, alpha)
+    for k in ("log_probs", "kl", "head_log_probs", "tail_log_prob"):
+        assert torch.allclose(a_same[k], a_theta[k])
+    # Nested jagged TensorDict path (used by engine_workers)
+    j_p = torch.nested.as_nested_tensor([torch.randn(3, K), torch.randn(5, K)], layout=torch.jagged)
+    j_s = torch.nested.as_nested_tensor([torch.randn(3, K), torch.randn(5, K)], layout=torch.jagged)
+    td_p = TensorDict({"npo_ref_head_log_probs": j_p}, batch_size=[2])
+    td_s = TensorDict({"npo_ref_head_log_probs": j_s}, batch_size=[2])
+    td_b = npo.blend_anchor_stats(td_p, td_s, alpha, keys=("npo_ref_head_log_probs",))
+    expected_vals = (alpha * j_p.values().double() + (1.0 - alpha) * j_s.values().double()).to(dtype=j_s.values().dtype)
+    assert torch.equal(td_b["npo_ref_head_log_probs"].offsets(), j_s.offsets())
+    assert torch.allclose(td_b["npo_ref_head_log_probs"].values(), expected_vals)
+    with pytest.raises(KeyError):
+        npo.blend_anchor_stats({"log_probs": a_theta["log_probs"]}, a_slow, alpha)
+
+
+def test_blend_anchor_stats_avoids_bf16_underflow():
+    """In BF16 with small ||theta - m||, dist mode avoids parameter-space rounding cancellation."""
+    torch.manual_seed(7)
+    alpha = 0.9
+    x = torch.randn(16, 32, dtype=torch.bfloat16)
+    w_m = torch.randn(32, VOCAB, dtype=torch.float32)
+    # Perturbation ~ 5e-3: visible in (theta - m) under BF16, but (1 - alpha) * delta = 5e-4 rounds heavily
+    w_theta = (w_m + 5e-3 * torch.randn_like(w_m)).to(torch.bfloat16)
+    w_m_bf16 = w_m.to(torch.bfloat16)
+    w_phi_bf16 = (alpha * w_theta.float() + (1.0 - alpha) * w_m_bf16.float()).to(torch.bfloat16)
+    w_phi_fp64 = alpha * w_theta.double() + (1.0 - alpha) * w_m_bf16.double()
+    sampler_logits = torch.randn(16, VOCAB, dtype=torch.float32)
+    ids, log_mu = _sampler_head(sampler_logits)
+    sampled = torch.randint(0, VOCAB, (16,))
+
+    a_ref = npo.partition_statistics(x.double() @ w_phi_fp64, ids, log_mu, sampled)
+    s_ref = npo.partition_statistics(
+        x.double() @ w_theta.double(),
+        ids,
+        log_mu,
+        sampled,
+        anchor_head_log_probs=a_ref["head_log_probs"],
+        anchor_tail_log_prob=a_ref["tail_log_prob"],
+    )
+
+    a_param = npo.partition_statistics(x @ w_phi_bf16, ids, log_mu, sampled)
+    s_param = npo.partition_statistics(
+        x @ w_theta,
+        ids,
+        log_mu,
+        sampled,
+        anchor_head_log_probs=a_param["head_log_probs"],
+        anchor_tail_log_prob=a_param["tail_log_prob"],
+    )
+
+    a_theta = npo.partition_statistics(x @ w_theta, ids, log_mu, sampled)
+    a_slow = npo.partition_statistics(x @ w_m_bf16, ids, log_mu, sampled)
+    a_dist = npo.blend_anchor_stats(a_theta, a_slow, alpha)
+    s_dist = npo.partition_statistics(
+        x @ w_theta,
+        ids,
+        log_mu,
+        sampled,
+        anchor_head_log_probs=a_dist["head_log_probs"],
+        anchor_tail_log_prob=a_dist["tail_log_prob"],
+    )
+
+    err_param = (s_param["var"].mean() - s_ref["var"].mean()).abs()
+    err_dist = (s_dist["var"].mean() - s_ref["var"].mean()).abs()
+    assert err_dist < err_param * 0.25

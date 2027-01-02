@@ -87,6 +87,9 @@ policy_loss:
   # NPO lookahead weight (docs/algo/npo.md): phi <- npo_alpha * theta + (1 - npo_alpha) * m.
   npo_alpha: 0.9
 
+  # NPO anchor interpolation mode: "param" (parameter-space phi) or "dist" (distribution-space geometric interpolation).
+  npo_anchor_mode: param
+
   # TRIAGE settings (https://arxiv.org/abs/2610.07043), used when loss_mode is "triage".
   # Thresholds follow the Qwen3-30B-A3B token-level runs in docs/algo/triage.md.
   triage:

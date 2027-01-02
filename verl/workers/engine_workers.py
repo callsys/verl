@@ -845,10 +845,28 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def compute_log_prob(self, data: TensorDict) -> TensorDict:
         if self._npo and tu.get(data, key="npo_capture", default=False):
             alpha = self.config.actor.policy_loss.npo_alpha
+            anchor_mode = getattr(self.config.actor.policy_loss, "npo_anchor_mode", "param")
+            tu.assign_non_tensor(data, disable_auto_offload=True)
             with self.actor.engine.eval_mode():
-                with npo.anchor_weights(self.actor.engine.module, self._npo_slow, alpha):
-                    tu.assign_non_tensor(data, disable_auto_offload=True)
-                    output = self.actor.infer_batch(data)
+                if anchor_mode == "dist":
+                    policy_output = self.actor.infer_batch(data)
+                    with npo.anchor_weights(self.actor.engine.module, self._npo_slow, 0.0):
+                        slow_output = self.actor.infer_batch(data)
+                    if (policy_output is None) != (slow_output is None):
+                        raise RuntimeError("Asymmetric None output between policy and slow NPO anchor forwards.")
+                    if policy_output is not None:
+                        output = npo.blend_anchor_stats(
+                            policy_output,
+                            slow_output,
+                            alpha,
+                            keys=("log_probs", "npo_ref_kl", "npo_ref_head_log_probs", "npo_ref_tail_log_prob"),
+                        )
+                    else:
+                        output = None
+                    del policy_output, slow_output
+                else:
+                    with npo.anchor_weights(self.actor.engine.module, self._npo_slow, alpha):
+                        output = self.actor.infer_batch(data)
         else:
             output = self.actor.infer_batch(data)
 

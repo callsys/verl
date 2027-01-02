@@ -183,6 +183,47 @@ def anchor_weights(policy: torch.nn.Module, slow: dict[str, torch.Tensor], alpha
                     local.copy_(saved[name])
 
 
+def _blend_tensor(p_val: torch.Tensor, s_val: torch.Tensor, alpha: float) -> torch.Tensor:
+    if p_val.is_nested or s_val.is_nested:
+        if not (p_val.is_nested and s_val.is_nested):
+            raise ValueError("Cannot blend nested and dense NPO anchor tensors.")
+        p_off, s_off = p_val.offsets(), s_val.offsets()
+        if p_off.shape != s_off.shape or not torch.equal(p_off, s_off):
+            raise ValueError("Mismatched jagged offsets when blending nested NPO anchor tensors.")
+        blended_vals = (alpha * p_val.values().double() + (1.0 - alpha) * s_val.values().double()).to(
+            dtype=s_val.values().dtype
+        )
+        return torch.nested.nested_tensor_from_jagged(blended_vals, offsets=s_off)
+    return (alpha * p_val.double() + (1.0 - alpha) * s_val.double()).to(dtype=s_val.dtype)
+
+
+def blend_anchor_stats(
+    policy_stats,
+    slow_stats,
+    alpha: float,
+    keys: tuple[str, ...] = ("log_probs", "kl", "head_log_probs", "tail_log_prob"),
+):
+    """Geometric interpolation on the sampler partition ``{top-k, tail}``.
+
+    Combines frozen policy ``theta_0`` and slow-average ``m`` partition log-probabilities in FP64:
+    ``log_tilde_phi = alpha * log_pi_theta0 + (1 - alpha) * log_pi_m``. The partition normalizing
+    constant ``log Z`` cancels identically in both ``h`` and ``Var`` (while standalone ``npo_anchor_kl``
+    and ``npo_log_ratio`` diagnostics reflect the unnormalized partition interpolation), avoiding BF16
+    cancellation of ``(1 - alpha)(theta - m)``.
+    """
+    p_keys = set(policy_stats.keys())
+    s_keys = set(slow_stats.keys())
+    for key in keys:
+        in_p, in_s = key in p_keys, key in s_keys
+        if in_p != in_s:
+            raise KeyError(f"Asymmetric NPO anchor key {key!r}: policy={in_p}, slow={in_s}.")
+    out = slow_stats.clone() if hasattr(slow_stats, "clone") else dict(slow_stats)
+    for key in keys:
+        if key in p_keys:
+            out[key] = _blend_tensor(policy_stats[key], slow_stats[key], alpha)
+    return out
+
+
 def validate_no_dropout(module: torch.nn.Module) -> None:
     """The policy (train mode) and the anchor (eval mode) must be the same function of their weights."""
     for path, child in module.named_modules():
